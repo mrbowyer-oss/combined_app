@@ -88,44 +88,130 @@ def home():
 
 
 # ===== WEATHER ROUTES =====
+# Weather comes from MET Norway (api.met.no): free, no key, and no shared daily limit.
+# Data licence: CC BY 4.0, credit "MET Norway". Their terms ask every app to identify itself.
+METNO_HEADERS = {"User-Agent": "combined-app-weather/1.0"}
+METNO_FORECAST_URL = "https://api.met.no/weatherapi/locationforecast/2.0/complete"
+METNO_SUN_URL = "https://api.met.no/weatherapi/sunrise/3.0/sun"
+
+
+def _uk_offset_hours(utc_dt):
+    """UK clock offset from UTC: +1 during British Summer Time, else 0."""
+    def last_sunday(year, month):
+        d = datetime.datetime(year, month + 1, 1) - datetime.timedelta(days=1) if month < 12 else datetime.datetime(year, 12, 31)
+        return d - datetime.timedelta(days=(d.weekday() + 1) % 7)
+    y = utc_dt.year
+    bst_start = last_sunday(y, 3).replace(hour=1)
+    bst_end = last_sunday(y, 10).replace(hour=1)
+    return 1 if bst_start <= utc_dt < bst_end else 0
+
+
+def _to_uk_local(utc_dt):
+    return utc_dt + datetime.timedelta(hours=_uk_offset_hours(utc_dt))
+
+
+def _metno_symbol_to_wmo(symbol):
+    """Map a MET Norway symbol (e.g. 'lightrainshowers_day') to the WMO weather code the homepage icons use."""
+    s = (symbol or "").split("_")[0]
+    if "thunder" in s:
+        return 95
+    if "snow" in s or "sleet" in s:
+        return 71
+    if "showers" in s:
+        return 80
+    if s.startswith("light") and "rain" in s:
+        return 51
+    if "rain" in s:
+        return 63 if s.startswith("heavy") else 61
+    if s == "fog":
+        return 45
+    if s == "cloudy":
+        return 3
+    if s in ("fair", "partlycloudy"):
+        return 2
+    if s == "clearsky":
+        return 0
+    return 3
+
+
 @app.route("/weather")
 def fetch_weather():
     global cached_weather
-    # Weather changes slowly; reuse a recent reading so Open-Meteo is asked at most every 15 minutes
+    # Weather changes slowly; reuse a recent reading so MET Norway is asked at most every 15 minutes
     if is_cache_valid(cached_weather, WEATHER_CACHE_TTL_MINUTES):
         return jsonify(cached_weather['data'])
     try:
-        logger.info("Fetching weather data")
+        logger.info("Fetching weather data from MET Norway")
         response = requests.get(
-            "https://api.open-meteo.com/v1/forecast",
-            params={
-                "latitude": WEATHER_LATITUDE,
-                "longitude": WEATHER_LONGITUDE,
-                "current_weather": "true",
-                "daily": "sunrise,sunset,precipitation_probability_max",
-                "timezone": "Europe/London"
-            },
-            headers={"User-Agent": "combined-app-weather/1.0"},
+            METNO_FORECAST_URL,
+            params={"lat": WEATHER_LATITUDE, "lon": WEATHER_LONGITUDE},
+            headers=METNO_HEADERS,
             timeout=10
         )
         if not response.ok:
-            # Keep Open-Meteo's own reason (e.g. a rate limit) so it shows in the logs and the error
-            raise requests.HTTPError(f"Open-Meteo returned {response.status_code}: {response.text[:200]}")
+            raise requests.HTTPError(f"MET Norway returned {response.status_code}: {response.text[:200]}")
+        series = response.json()["properties"]["timeseries"]
 
-        data = response.json()
-        current = data["current_weather"]
-        daily = data["daily"]
+        now_utc = datetime.datetime.utcnow()
+        # The forecast step covering now (series starts at the current hour)
+        current = series[0]
+        for step in series:
+            if datetime.datetime.strptime(step["time"], "%Y-%m-%dT%H:%M:%SZ") <= now_utc:
+                current = step
+            else:
+                break
+        details = current["data"]["instant"]["details"]
+        symbol = (current["data"].get("next_1_hours") or current["data"].get("next_6_hours") or {}).get("summary", {}).get("symbol_code")
 
-        wind_speed_mph = round(current["windspeed"] * 0.621371, 1)
+        # MET Norway gives no rain probability for the UK, only hourly amounts.
+        # "Chance of rain" is the share of the next 12 hours with rain forecast (0.1 mm or more).
+        today_uk = _to_uk_local(now_utc).date()
+        window_start = now_utc.replace(minute=0, second=0, microsecond=0)
+        window_end = window_start + datetime.timedelta(hours=12)
+        hours = wet = 0
+        rain_mm = 0.0
+        for step in series:
+            t = datetime.datetime.strptime(step["time"], "%Y-%m-%dT%H:%M:%SZ")
+            nxt = step["data"].get("next_1_hours")
+            if not nxt or t < window_start:
+                continue
+            if t >= window_end:
+                break
+            amount = nxt.get("details", {}).get("precipitation_amount", 0.0)
+            hours += 1
+            rain_mm += amount
+            if amount >= 0.1:
+                wet += 1
+        precip_chance = round(100 * wet / hours) if hours else 0
+
+        # Sunrise and sunset, as UK local times like Open-Meteo gave them ("2026-12-10T08:14")
+        sunrise = sunset = None
+        try:
+            offset = _uk_offset_hours(now_utc)
+            sun = requests.get(
+                METNO_SUN_URL,
+                params={"lat": WEATHER_LATITUDE, "lon": WEATHER_LONGITUDE,
+                        "date": today_uk.isoformat(), "offset": f"+{offset:02d}:00"},
+                headers=METNO_HEADERS,
+                timeout=10
+            )
+            sun.raise_for_status()
+            props = sun.json()["properties"]
+            sunrise = props.get("sunrise", {}).get("time", "")[:16] or None
+            sunset = props.get("sunset", {}).get("time", "")[:16] or None
+        except Exception as e:
+            logger.warning(f"Could not fetch sunrise/sunset: {e}")
 
         weather_data = {
-            "source": "open-meteo.com",
-            "temperature": current["temperature"],
-            "weather_code": current["weathercode"],
-            "wind_speed": wind_speed_mph,
-            "precip_chance": daily["precipitation_probability_max"][0],
-            "sunrise": daily["sunrise"][0],
-            "sunset": daily["sunset"][0]
+            "source": "MET Norway (api.met.no), CC BY 4.0",
+            "temperature": details["air_temperature"],
+            "weather_code": _metno_symbol_to_wmo(symbol),
+            "symbol": symbol,
+            "wind_speed": round(details["wind_speed"] * 2.236936, 1),  # m/s to mph
+            "precip_chance": precip_chance,
+            "precip_mm_next_12h": round(rain_mm, 1),
+            "sunrise": sunrise,
+            "sunset": sunset
         }
 
         cached_weather = {
@@ -144,6 +230,8 @@ def fetch_weather():
         return jsonify({"error": "Weather service unavailable", "detail": str(e)[:300]}), 503
     except Exception as e:
         logger.error(f"Unexpected error fetching weather: {e}")
+        if cached_weather:
+            return jsonify(cached_weather['data'])
         return jsonify({"error": "Internal server error"}), 500
 
 
