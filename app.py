@@ -2,8 +2,11 @@ from flask import Flask, jsonify
 from flask_cors import CORS
 import requests
 from bs4 import BeautifulSoup
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urljoin, quote
 import datetime
 import logging
+import re
 
 app = Flask(__name__)
 CORS(app)
@@ -25,6 +28,11 @@ WEATHER_LONGITUDE = -2.384
 cached_weather = None
 cached_course_status = None
 cached_notes = None
+
+# Events
+EVENTS_URL = "https://davyhulme.intelligentgolf.co.uk/club_events.php"
+EVENTS_CACHE_TTL_MINUTES = 60  # Events change rarely; scrape at most once an hour
+cached_events = None
 
 
 def is_cache_valid(cache_data, ttl_minutes=CACHE_TTL_MINUTES):
@@ -214,6 +222,111 @@ def get_cached_notes():
 
     logger.warning("No valid cached notes available")
     return jsonify({"error": "No cached notes available or cache expired"}), 404
+
+
+# ===== EVENTS ROUTE =====
+def _absolute_url(path):
+    """Make an IntelligentGolf relative path absolute, encoding spaces and other unsafe characters."""
+    return urljoin(EVENTS_URL, quote(path, safe="/:?=&%()'"))
+
+
+def _scrape_event_detail(ticket_url):
+    """Read one event's ticket page for its full date, description and sold-out state."""
+    detail = {"date": None, "description": None, "sold_out": None}
+    try:
+        response = requests.get(ticket_url, timeout=8)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.content, 'html.parser')
+        text = soup.get_text("\n", strip=True)
+
+        # e.g. "Saturday 19/12/2026"
+        m = re.search(r'\b(\d{2})/(\d{2})/(\d{4})\b', text)
+        if m:
+            detail["date"] = f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+
+        # The description sits between the date line and the ticket counter
+        if m:
+            after = text[m.end():]
+            cut = re.split(r'\n(?:SOLD OUT|\d+\n\s*tickets available|Prices:)', after, maxsplit=1)[0]
+            description = re.sub(r'\s+', ' ', cut)
+            # IntelligentGolf stores some emoji as a lone "?"; drop those
+            description = re.sub(r'(?:^|\s)\?(?=\s|$)', '', description).strip()
+            detail["description"] = description or None
+
+        detail["sold_out"] = bool(re.search(r'SOLD OUT', text)) or bool(re.search(r'\n0\n\s*tickets available', text))
+    except requests.RequestException as e:
+        logger.warning(f"Could not read event page {ticket_url}: {e}")
+    return detail
+
+
+def scrape_events():
+    """Scrape the public IntelligentGolf club events list."""
+    logger.info(f"Scraping events from {EVENTS_URL}")
+    response = requests.get(EVENTS_URL, timeout=10)
+    response.raise_for_status()
+    soup = BeautifulSoup(response.content, 'html.parser')
+
+    events = []
+    for el in soup.select('.events-list .event'):
+        name_el = el.select_one('.event-name')
+        if not name_el:
+            continue
+        image_el = el.select_one('.event-image')
+        image = None
+        if image_el and image_el.get('style'):
+            # Match the quote that opens url(...) so filenames like "party (1).png" stay whole
+            m = re.search(r"url\((['\"]?)(.*?)\1\)", image_el['style'])
+            if m:
+                image = _absolute_url(m.group(2))
+        event_url = el.get('data-event-url', '')
+        link = urljoin(EVENTS_URL, event_url.split('&return=')[0]) if event_url else EVENTS_URL
+        prices = [p.get_text(" ", strip=True) for p in el.select('.event-price .badge')]
+        price_text = el.select_one('.event-price').get_text(" ", strip=True) if el.select_one('.event-price') else ""
+
+        events.append({
+            "id": el.get('data-event-id'),
+            "name": name_el.get_text(strip=True),
+            "date_text": el.select_one('.event-date').get_text(strip=True) if el.select_one('.event-date') else None,
+            "image": image,
+            "link": link,
+            "prices": prices,
+            "sold_out": "SOLD OUT" in price_text.upper(),
+        })
+
+    # Fill in full dates and descriptions from each ticket page, in parallel
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        details = list(pool.map(lambda e: _scrape_event_detail(e["link"]), events))
+    for event, detail in zip(events, details):
+        event["date"] = detail["date"]
+        event["description"] = detail["description"]
+        event["sold_out"] = event["sold_out"] or bool(detail["sold_out"])
+
+    logger.info(f"Successfully scraped {len(events)} events")
+    return events
+
+
+@app.route("/events")
+def get_events():
+    """Upcoming club events from IntelligentGolf, cached for an hour."""
+    global cached_events
+    if is_cache_valid(cached_events, EVENTS_CACHE_TTL_MINUTES):
+        return jsonify(cached_events['data'])
+
+    try:
+        events_data = {
+            "events": scrape_events(),
+            "source": "davyhulme.intelligentgolf.co.uk",
+            "updated": datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+        }
+        cached_events = {'data': events_data, 'timestamp': datetime.datetime.utcnow()}
+        return jsonify(events_data)
+
+    except Exception as e:
+        logger.error(f"Failed to scrape events: {e}")
+        # Serve the last good list rather than nothing
+        if cached_events:
+            return jsonify(cached_events['data'])
+        return jsonify({"error": "Events unavailable"}), 503
 
 
 # ===== COMBINED ROUTE (BONUS) =====
