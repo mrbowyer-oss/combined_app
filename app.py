@@ -23,6 +23,7 @@ CACHE_TTL_MINUTES = 5  # Cache expires after 5 minutes
 GOLF_COURSE_URL = "https://davyhulme.intelligentgolf.co.uk/visitorbooking/"
 WEATHER_LATITUDE = 53.455
 WEATHER_LONGITUDE = -2.384
+WEATHER_CACHE_TTL_MINUTES = 15
 
 # Cache structure: {data: dict, timestamp: datetime}
 cached_weather = None
@@ -90,6 +91,9 @@ def home():
 @app.route("/weather")
 def fetch_weather():
     global cached_weather
+    # Weather changes slowly; reuse a recent reading so Open-Meteo is asked at most every 15 minutes
+    if is_cache_valid(cached_weather, WEATHER_CACHE_TTL_MINUTES):
+        return jsonify(cached_weather['data'])
     try:
         logger.info("Fetching weather data")
         response = requests.get(
@@ -101,9 +105,12 @@ def fetch_weather():
                 "daily": "sunrise,sunset,precipitation_probability_max",
                 "timezone": "Europe/London"
             },
+            headers={"User-Agent": "combined-app-weather/1.0"},
             timeout=10
         )
-        response.raise_for_status()
+        if not response.ok:
+            # Keep Open-Meteo's own reason (e.g. a rate limit) so it shows in the logs and the error
+            raise requests.HTTPError(f"Open-Meteo returned {response.status_code}: {response.text[:200]}")
 
         data = response.json()
         current = data["current_weather"]
@@ -131,7 +138,10 @@ def fetch_weather():
 
     except requests.RequestException as e:
         logger.error(f"Weather API request failed: {e}")
-        return jsonify({"error": "Weather service unavailable"}), 503
+        # Serve the last good reading rather than nothing
+        if cached_weather:
+            return jsonify(cached_weather['data'])
+        return jsonify({"error": "Weather service unavailable", "detail": str(e)[:300]}), 503
     except Exception as e:
         logger.error(f"Unexpected error fetching weather: {e}")
         return jsonify({"error": "Internal server error"}), 500
